@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Gantt por Veículo - Trips + Events</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Plotly.js (CDN) -->
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    header {
+      padding: 12px 16px;
+      border-bottom: 1px solid rgba(127,127,127,.25);
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline;
+    }
+    header .title { font-weight: 700; font-size: 1.05rem; margin-right: 6px; }
+    header .pill { font: inherit; background: rgba(127,127,127,.12); border-radius: 999px; padding: 4px 10px; }
+    #chart { width: 100%; height: 80vh; }
+    #status { padding: 8px 16px; font-size: .92rem; }
+    .err { color: #c62828; }
+    .muted { opacity: .7; }
+    footer { padding: 8px 16px; font-size: .8rem; opacity: .8; border-top: 1px solid rgba(127,127,127,.25); }
+    code { background: rgba(127,127,127,.12); padding: 1px 6px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">Gantt por Veículo</div>
+    <div id="pills" class="muted"></div>
+  </header>
+
+  <div id="status" class="muted">Carregando…</div>
+  <div id="chart"></div>
+
+  <footer>
+    <div>Fonte dos campos dos relatórios conforme exemplos anexados (GanttEvents / GanttTrips).</div>
+  </footer>
+
+<script>
+(function(){
+  const apiUrl = 'https://mobilecom-internal-api.azurewebsites.net/api/Report/GenerateCustomReportByVehicle';
+
+  // Utilitários
+  const $ = (sel) => document.querySelector(sel);
+  const params = new URLSearchParams(location.search);
+
+  const companyAbreviation = params.get('companyAbreviation') || params.get('companyAbbreviation'); // tolera variação
+  const vehicleId         = params.get('vehicleId');
+  const from              = params.get('from');
+  const to                = params.get('to');
+  const token             = params.get('token'); // Bearer token (JWT)
+
+  // UI de pílulas no topo
+  const pills = [];
+  if (companyAbreviation) pills.push(`Empresa: <code>${companyAbreviation}</code>`);
+  if (vehicleId)          pills.push(`Veículo: <code>${vehicleId}</code>`);
+  if (from)               pills.push(`De: <code>${from}</code>`);
+  if (to)                 pills.push(`Até: <code>${to}</code>`);
+  if (token)              pills.push(`Auth: <code>Bearer …</code>`);
+  $('#pills').innerHTML = pills.map(t => `<span class="pill">${t}</span>`).join(' ');
+
+  // Validação mínima
+  function requireParam(name, val) {
+    if (!val) throw new Error(`Parâmetro ausente: ${name}`);
+  }
+  try {
+    requireParam('companyAbreviation', companyAbreviation);
+    requireParam('vehicleId', vehicleId);
+    requireParam('from', from);
+    requireParam('to', to);
+    requireParam('token', token);
+  } catch(err) {
+    $('#status').innerHTML = `<span class="err">${err.message}</span><br/>
+      Use: <code>?companyAbreviation=OTT&vehicleId=401410062&from=2025-08-12&to=2025-08-12&token=SEU_TOKEN</code>`;
+    return;
+  }
+
+  function toIsoIfDateOnly(s) {
+    // Se vier apenas YYYY-MM-DD, mantenha — backend espera string simples.
+    return s;
+  }
+
+  async function postReport(reportName) {
+    const body = {
+      companyAbreviation,
+      reportName,
+      vehicleId: Number(vehicleId),
+      from: toIsoIfDateOnly(from),
+      to: toIsoIfDateOnly(to)
+    };
+    const res = await fetch(apiUrl, {
+      method: 'POST',
+      mode: 'cors',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(()=> '');
+      throw new Error(`Erro ${res.status} em ${reportName}: ${text || res.statusText}`);
+    }
+    return res.json();
+  }
+
+  // Normalização para Timeline Plotly
+  function parseDateTime(s) {
+    // Espera "YYYY-MM-DD HH:mm:ss" — manter como local, o Plotly aceita string.
+    // Caso venha "YYYY-MM-DDTHH:mm:ssZ" também funciona.
+    // Se vier nulo, retorna null.
+    return s ?? null;
+  }
+
+  // Converte GanttTrips -> barras na linha "Trips"
+  function mapTrips(trips) {
+    // Ex.: [{"Início":"2025-08-12 03:00:09","Fim":"2025-08-12 04:04:48", ...}, ...]
+    const items = (trips || []).map((t, idx) => ({
+      y: 'Trips',
+      x0: parseDateTime(t['Início']),
+      x1: parseDateTime(t['Fim']),
+      label: t['Grouping'] || `Trip ${idx+1}`,
+      hover: [
+        `<b>Trip</b>`,
+        t['Grouping'] ? `Grupo: ${t['Grouping']}` : null,
+        t['Quilometragem'] ? `KM: ${t['Quilometragem']}` : null,
+        t['Combustível consumido'] ? `Comb.: ${t['Combustível consumido']}` : null,
+        `Início: ${t['Início']}`,
+        `Fim: ${t['Fim']}`
+      ].filter(Boolean).join('<br>')
+    })).filter(it => it.x0 && it.x1);
+    return items;
+  }
+
+  // Converte GanttEvents -> barras por "Infração"
+  function mapEvents(events) {
+    // Ex.: [{"Infração":"SEG - VELOCIDADE","Início":"...","Fim":"..."}, ...]
+    const items = (events || []).map((e, idx) => ({
+      y: e['Infração'] || 'Evento',
+      x0: parseDateTime(e['Início']),
+      x1: parseDateTime(e['Fim']),
+      label: e['Grouping'] || `Evento ${idx+1}`,
+      hover: [
+        `<b>${e['Infração'] || 'Evento'}</b>`,
+        e['Quantidade'] ? `Qtd: ${e['Quantidade']}` : null,
+        e['Grouping'] ? `Grupo: ${e['Grouping']}` : null,
+        `Início: ${e['Início']}`,
+        `Fim: ${e['Fim']}`
+      ].filter(Boolean).join('<br>')
+    })).filter(it => it.x0 && it.x1);
+    return items;
+  }
+
+  function toPlotlyTraces(unifiedItems) {
+    // Para evitar milhares de traces, faremos 1 único trace tipo "bar" orientado em x como "timeline":
+    // Em Plotly moderno, o recomendado é usar o "type: 'bar'" com base + width,
+    // mas a abordagem mais simples é "type: 'bar'" stacked horizontal.
+    // Contudo, para um Gantt com hover adequado, vamos usar o trace "timeline":
+    return [{
+      type: 'timeline',
+      x: unifiedItems.map(i => [i.x0, i.x1]),
+      y: unifiedItems.map(i => i.y),
+      hovertemplate: unifiedItems.map(i => i.hover),
+      // O nome de cada barra aparece na legenda apenas se "legendgrouptitle" etc.
+      // Vamos colorir por categoria Y usando "marker.color" por item para manter Trips separado das Infrações.
+      // Cores default do Plotly são aceitáveis (não forçar cores).
+      text: unifiedItems.map(i => i.label || ''),
+      hoverinfo: 'text',
+      // Deixe a barra “sem texto” na barra (textposition none) e hover rico.
+      textposition: 'none',
+      showlegend: false
+    }];
+  }
+
+  function computeLayout(unifiedItems) {
+    // Garante "Trips" no topo e depois as outras categorias (ordem alfabética por padrão).
+    const categories = Array.from(new Set(unifiedItems.map(i => i.y)));
+    // Move "Trips" para o início:
+    const catOrdered = ['Trips', ...categories.filter(c => c !== 'Trips')];
+
+    const minX = unifiedItems.reduce((min, i) => min < i.x0 ? min : i.x0, unifiedItems[0]?.x0 || null);
+    const maxX = unifiedItems.reduce((max, i) => max > i.x1 ? max : i.x1, unifiedItems[0]?.x1 || null);
+
+    return {
+      title: `Gantt de Trips & Eventos — Veículo ${vehicleId}`,
+      margin: { l: 180, r: 20, t: 48, b: 48 },
+      xaxis: {
+        type: 'date',
+        tickformat: '%d/%m %H:%M',
+        range: (minX && maxX) ? [minX, maxX] : undefined,
+      },
+      yaxis: {
+        categoryorder: 'array',
+        categoryarray: catOrdered
+      },
+      hovermode: 'closest',
+      bargap: 0.15,
+      showlegend: false
+    };
+  }
+
+  async function main() {
+    try {
+      $('#status').textContent = 'Buscando relatórios…';
+      const [tripsData, eventsData] = await Promise.all([
+        postReport('GanttTrips'),
+        postReport('GanttEvents')
+      ]);
+
+      // Alguns backends retornam { data: [...] } — tolerar formatos comuns:
+      const tripsArr  = Array.isArray(tripsData)  ? tripsData  : (Array.isArray(tripsData?.data)  ? tripsData.data  : []);
+      const eventsArr = Array.isArray(eventsData) ? eventsData : (Array.isArray(eventsData?.data) ? eventsData.data : []);
+
+      // Mapeia:
+      const tripsItems  = mapTrips(tripsArr);
+      const eventsItems = mapEvents(eventsArr);
+
+      // Unifica — Trips primeiro (já garantimos pelo layout, mas manter ordenação no array também ajuda):
+      const unified = [...tripsItems, ...eventsItems];
+
+      if (!unified.length) {
+        $('#status').innerHTML = '<span class="err">Sem dados para o intervalo informado.</span>';
+        return;
+      }
+
+      const traces = toPlotlyTraces(unified);
+      const layout = computeLayout(unified);
+      $('#status').textContent = `OK • ${tripsItems.length} intervalos de Trips, ${eventsItems.length} eventos`;
+      await Plotly.newPlot('chart', traces, layout, {responsive: true, displaylogo: false});
+    } catch (err) {
+      console.error(err);
+      $('#status').innerHTML = `<span class="err">Falha ao carregar: ${err.message}</span>
+        <div class="muted">Verifique o <code>token</code>, parâmetros e CORS do endpoint.</div>`;
+    }
+  }
+
+  // start
+  main();
+})();
+</script>
+</body>
+</html>
